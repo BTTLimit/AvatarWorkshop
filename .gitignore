@@ -1,0 +1,12 @@
+runtime/
+__pycache__/
+*.pyc
+*.pyo
+*.zip
+
+# 示例输出
+示例/*_抠图*.png
+示例/*_头像_*.png
+示例/原图_*.png
+
+*.log
