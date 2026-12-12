@@ -19,6 +19,9 @@ PAD_RATIO = 0.25          # 边缘被切断时，向外镜像补多少（按该�
 BORDER_TOUCH = 0.02       # 边缘上超过这个比例是前景，就认为人物被画面切断
 HOLE_RATIO = 0.004        # 小于整图这个比例的封闭空洞直接补实
 NOTCH_RATIO = 0.03        # 小于整图这个比例的“边框缺口”判定为被切断的衣服
+HAIR_BAND = 120           # 保留发丝：轮廓外多少像素内做差值 matte
+HAIR_SOFT = 8             # 保留发丝：alpha 高于它的细小连通域都留下
+HAIR_INTRUDER = 0.01      # 保留发丝：贴边且大于整图这个比例的大块（另一个角色）才丢
 PICKER_EXE = r"C:\Software_Portable\ASScolorPicker\ASSColorPicker.exe"
 PICK_TIMEOUT = 180        # 等取色的默认秒数
 
@@ -219,6 +222,12 @@ def cutout(img: Image.Image, session) -> Image.Image:
     return remove(img, session=session, post_process_mask=True)
 
 
+def cutout_soft(img: Image.Image, session) -> Image.Image:
+    """保留软 alpha：不做 post_process，细发丝才不会被二值化削掉。"""
+    from rembg import remove
+    return remove(img, session=session, post_process_mask=False)
+
+
 def border_sides(alpha: np.ndarray, thr=128, touch=BORDER_TOUCH):
     """找出人物被画面切到的边（该边有足够多前景像素）。"""
     sides = []
@@ -265,8 +274,10 @@ def cutout_smart(img: Image.Image, session) -> Image.Image:
 def clean_mask(im: Image.Image, src: Image.Image = None) -> Image.Image:
     """补掉人物内部的小破洞、被画面切断的衣角，丢掉零碎小岛，但不破坏头发丝。
 
-    rembg 在全透明区域的 RGB 一般是 0（黑），所以补 alpha 时必须把原图的
-    颜色一起补回来，否则补出的地方会是黑块。
+    两个容易踩的坑：
+    1. 孤立前景算出 keep 后必须写回 alpha，否则“画面边缘的另一个角色/衣袖”会留下；
+    2. 补洞的颜色不能用原图（透明处往往是背景色，会把洞补成白块），
+       要用离洞最近的实心前景颜色。
     """
     from scipy import ndimage
     arr = np.array(im)
@@ -275,18 +286,29 @@ def clean_mask(im: Image.Image, src: Image.Image = None) -> Image.Image:
     if m.sum() == 0:
         return im
     area = m.shape[0] * m.shape[1]
+    h, w = m.shape
     fill = np.zeros_like(m)
 
-    # 1) 去掉孤立的零碎前景（面积 < 0.05% 整图，且远离主体）
+    # 1) 选主体：最大连通域；其它贴着画面边缘的（另一个角色、衣袖）丢掉；
+    #    不贴边的大块（断开的发束/配件）保留。
     lab, n = ndimage.label(m)
+    keep = m.copy()
     if n > 1:
         sizes = ndimage.sum(m, lab, range(1, n + 1))
         big = int(np.argmax(sizes)) + 1
         keep = np.zeros_like(m)
         for i in range(1, n + 1):
-            if sizes[i - 1] >= max(area * 0.0005, sizes[big - 1] * 0.02):
+            if i == big:
                 keep |= (lab == i)
-        m = keep
+                continue
+            if sizes[i - 1] < max(area * 0.0005, sizes[big - 1] * 0.02):
+                continue
+            ys, xs = np.where(lab == i)
+            sides = (int(ys.min() == 0) + int(ys.max() == h - 1)
+                     + int(xs.min() == 0) + int(xs.max() == w - 1))
+            if sides > 0:       # 贴边又不是主体 → 画面外的角色/衣物
+                continue
+            keep |= (lab == i)
 
     # 2) 补封闭的小空洞（白色校服里被误判成透明的那几块）
     filled = ndimage.binary_fill_holes(m)
@@ -300,26 +322,40 @@ def clean_mask(im: Image.Image, src: Image.Image = None) -> Image.Image:
                     fill |= (hl == i)
 
     # 3) 边框缺口：人物被画面切掉时，模型常把贴着边框的一块白色衣服判成背景。
-    #    这种缺口只碰到一条边框、被人物包着，和“外面的背景”不是同一块连通域。
+    #    只补“颜色和相邻前景接近”的缺口；背景色和人物差得远，就保持透明。
     trans = a <= 127
     tl, tn = ndimage.label(trans)
     if tn > 1:
         tsizes = ndimage.sum(trans, tl, range(1, tn + 1))
-        h, w = trans.shape
+        srcrgb = np.array(src)[..., :3] if src is not None else arr[..., :3]
         for i in range(1, tn + 1):
             if tsizes[i - 1] >= area * NOTCH_RATIO:
                 continue
-            ys, xs = np.where(tl == i)
+            region = tl == i
+            ys, xs = np.where(region)
             sides = (int(ys.min() == 0) + int(ys.max() == h - 1)
                      + int(xs.min() == 0) + int(xs.max() == w - 1))
-            if sides == 1:          # 只从一条边开口 → 是被切断的衣服缺口
-                fill[ys, xs] = True
+            if sides != 1:
+                continue
+            adj = ndimage.binary_dilation(region, iterations=4) & m
+            if not adj.any():
+                continue
+            if src is not None:
+                avg_src = srcrgb[region].mean(axis=0)
+                avg_fg = arr[adj][:, :3].mean(axis=0)
+                if float(np.linalg.norm(avg_src - avg_fg)) > 60:
+                    continue
+            fill |= region
 
     if fill.any():
-        if src is not None:
-            arr[fill, :3] = np.array(src)[..., :3][fill]
+        # 用最近的实心前景颜色补，而不是原图（原图那里常是背景色）
+        idx = ndimage.distance_transform_edt(~m, return_distances=False, return_indices=True)
+        pure = arr[..., :3][tuple(idx)]
+        arr[fill, :3] = pure[fill]
         a[fill] = 255
 
+    # 4) 最后才把“非主体”的 alpha 清掉
+    a[~keep] = 0
     arr[..., 3] = a
     return Image.fromarray(arr, "RGBA")
 
@@ -338,23 +374,91 @@ def trim(im: Image.Image, pad_ratio=0.03) -> Image.Image:
 
 
 def decontaminate(im: Image.Image) -> Image.Image:
-    """去掉半透明边缘上的背景色残留（绿边/白边），减少换背景后的描边。"""
-    arr = np.array(im).astype(np.float32)
-    rgb, alpha = arr[..., :3], arr[..., 3:4] / 255.0
-    fg = alpha[..., 0] > 0.97
-    if fg.sum() < 10:
-        return im
-    # 用最近的前景实心像素颜色外推，近似“纯前景色”
+    """去掉半透明边缘的背景色残留：用最近“确定背景色”做反混合。
+
+    观察值 I = a*F + (1-a)*B，反解 F = (I - (1-a)*B)/a。
+    之前把最近前景色当成 B，低 alpha 的发丝会被放大成亮边；
+    改用最近背景色 B 后，深色发丝在深色背景上就不会发白。
+    """
     from scipy import ndimage
-    idx = ndimage.distance_transform_edt(~fg, return_distances=False, return_indices=True)
-    pure = rgb[tuple(idx)]
-    edge = (alpha[..., 0] > 0.02) & (alpha[..., 0] < 0.97)
+    arr = np.array(im).astype(np.float32)
+    rgb, alpha = arr[..., :3], arr[..., 3] / 255.0
+    bg = alpha < 0.02
+    if not bg.any():
+        return im
+    idx = ndimage.distance_transform_edt(~bg, return_distances=False, return_indices=True)
+    B = rgb[tuple(idx)]
+    edge = (alpha > 0.02) & (alpha < 0.98)
+    a = alpha
+    fix = np.clip((rgb - (1 - a)[..., None] * B) / np.maximum(a, 1e-3)[..., None], 0, 255)
     out = rgb.copy()
-    a = alpha[..., 0]
-    fix = np.clip((rgb - (1 - a)[..., None] * pure) / np.maximum(a, 1e-3)[..., None], 0, 255)
     out[edge] = fix[edge]
     arr[..., :3] = out
     return Image.fromarray(arr.astype(np.uint8), "RGBA")
+
+
+def clean_soft(cut: Image.Image) -> Image.Image:
+    """保留发丝模式的清理：只丢掉“贴边的大块外人”，不按面积删细小连通域。"""
+    from scipy import ndimage
+    arr = np.array(cut)
+    a = arr[..., 3]
+    m = a > HAIR_SOFT
+    if not m.any():
+        return cut
+    area = m.size
+    lab, n = ndimage.label(m)
+    if n > 1:
+        sizes = ndimage.sum(m, lab, range(1, n + 1))
+        big = int(np.argmax(sizes)) + 1
+        h, w = m.shape
+        objs = ndimage.find_objects(lab)
+        keep = np.zeros_like(m)
+        for i in range(1, n + 1):
+            if i == big:
+                keep |= (lab == i)
+                continue
+            sl = objs[i - 1]
+            if sl is None:
+                continue
+            ys, xs = sl
+            touches = (ys.start == 0 or ys.stop >= h or xs.start == 0 or xs.stop >= w)
+            if touches and sizes[i - 1] >= area * HAIR_INTRUDER:
+                continue
+            keep[sl] |= (lab[sl] == i)
+        a[~keep] = 0
+        arr[..., 3] = a
+    return Image.fromarray(arr, "RGBA")
+
+
+def keep_hair_matte(cut: Image.Image, src: Image.Image) -> Image.Image:
+    """差值 matte：用最近背景色 / 最近前景色，把轮廓外的极细发丝补成连续 alpha。
+
+    对平涂/浅色背景效果最好；复杂背景下会带噪，可把 HAIR_BAND 调小。
+    """
+    from scipy import ndimage
+    rgb = np.array(src.convert("RGB"), dtype=np.float32) / 255.0
+    a = np.array(cut.getchannel("A"), dtype=np.float32) / 255.0
+    fg = a > 0.9
+    bg = a < 0.02
+    if not fg.any() or not bg.any():
+        return cut
+    band = ndimage.binary_dilation(fg, iterations=HAIR_BAND) & ~fg
+    idx_bg = ndimage.distance_transform_edt(~bg, return_distances=False, return_indices=True)
+    B = rgb[idx_bg[0], idx_bg[1]]
+    idx_fg = ndimage.distance_transform_edt(~fg, return_distances=False, return_indices=True)
+    F = rgb[idx_fg[0], idx_fg[1]]
+    d = B - rgb
+    fb = B - F
+    den = np.sum(fb * fb, axis=2)
+    alpha_c = np.where(den > 1e-6, np.sum(d * fb, axis=2) / np.maximum(den, 1e-6), 0.0)
+    alpha_c = np.clip(alpha_c, 0.0, 1.0)
+    alpha_c[alpha_c < 0.03] = 0.0
+    a2 = a.copy()
+    a2[band] = np.maximum(a[band], alpha_c[band])
+    arr = np.array(cut)
+    arr[..., 3] = np.round(np.clip(a2, 0, 1) * 255).astype(np.uint8)
+    arr[..., :3] = np.array(src.convert("RGB"))
+    return Image.fromarray(arr, "RGBA")
 
 
 def face_box(im: Image.Image):
@@ -435,18 +539,32 @@ def build_avatars(cut: Image.Image, size: int = 1024, bg=None):
     return head_sq, base
 
 
-def cut_one(path: str, session) -> Image.Image:
-    """单张图的完整抠图流程（不含出图）。"""
+def cut_one_full(path: str, session, keep_hair: bool = False):
+    """单张图完整抠图，同时返回 (裁剪后的抠图, 未裁剪抠图, 原图)。
+
+    未裁剪抠图和原图尺寸一致，供手动修边时做坐标映射 / 恢复取样。
+    keep_hair=True：软 alpha + 保留细小连通域 + 差值 matte（保极细发丝）。
+    """
     src = ImageOps.exif_transpose(Image.open(path)).convert("RGBA")
-    cut = cutout_smart(src, session)
-    cut = clean_mask(cut, src)
+    if keep_hair:
+        cut = cutout_soft(src, session)
+        cut = clean_soft(cut)
+        cut = keep_hair_matte(cut, src)
+    else:
+        cut = cutout_smart(src, session)
+        cut = clean_mask(cut, src)
     cut = decontaminate(cut)
-    return trim(cut)
+    return trim(cut), cut, src
 
 
-def process(path: str, session, outdir: str, size: int = 1024, bg=None, bg_all=False):
+def cut_one(path: str, session, keep_hair: bool = False) -> Image.Image:
+    """单张图的完整抠图流程（不含出图）。"""
+    return cut_one_full(path, session, keep_hair)[0]
+
+
+def process(path: str, session, outdir: str, size: int = 1024, bg=None, bg_all=False, keep_hair: bool = False):
     name = os.path.splitext(os.path.basename(path))[0]
-    cut = cut_one(path, session)
+    cut = cut_one(path, session, keep_hair)
     if bg:
         log("   已选背景色：" + color_desc(bg[:3]))
     cut_path = os.path.join(outdir, f"{name}_抠图.png")
@@ -484,6 +602,7 @@ def main():
     bg = None
     bg_all = False
     model = "isnet-anime"
+    keep_hair = False
     do_pick = False
     pick_timeout = PICK_TIMEOUT
     for a in sys.argv[1:]:
@@ -515,6 +634,8 @@ def main():
                 pick_timeout = int(a.split("=", 1)[1])
         elif a == "--bg-all":
             bg_all = True
+        elif a == "--keep-hair":
+            keep_hair = True
         elif a == "--no-launch":
             globals()["_NO_LAUNCH"] = True
 
@@ -561,7 +682,7 @@ def main():
         try:
             outdir = default_outdir(f)
             log(f"[{i}/{len(files)}] {os.path.basename(f)}")
-            outs = process(f, session, outdir, size=size, bg=bg, bg_all=bg_all)
+            outs = process(f, session, outdir, size=size, bg=bg, bg_all=bg_all, keep_hair=keep_hair)
             for o in outs:
                 log("   ->", o)
         except Exception as e:

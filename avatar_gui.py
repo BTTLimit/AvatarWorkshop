@@ -1,17 +1,20 @@
 # -*- coding: utf-8 -*-
-"""头像工坊 v1.8.2 —— 图形界面：抠图 + 背景调色 + 实时预览（含取色器剪贴板联动）。
+"""头像工坊 v1.9.6 —— 图形界面：抠图 + 背景调色 + 实时预览（含取色器剪贴板联动）。
 
 和命令行版共用 avatar_cutout.py 里同一套算法：预览和保存走同一条代码路径，
 所以预览看到的就是保存下来的样子。
 """
 import json
+import math
 import os
 import sys
 import threading
 import time
 import traceback
 
-from PIL import Image, ImageTk
+import numpy as np
+
+from PIL import Image, ImageDraw, ImageTk
 
 import tkinter as tk
 from tkinter import ttk, filedialog, colorchooser, messagebox
@@ -20,10 +23,39 @@ import avatar_cutout as core
 
 PREVIEW = 470
 CHECKER = 16
+EDIT_LOW_PX = 20_000_000   # 修边画布低于这个像素数时用“背景层+抠图层”快速平移
+
+MODEL_FAST = "快速 · ISNet"
+MODEL_CLEAN = "干净 · BirefNet"
+MODEL_MAP = {MODEL_FAST: "isnet-anime", MODEL_CLEAN: "birefnet-general-lite"}
 
 
 def log(*a):
     print(*a, flush=True)
+
+
+def save_limited(img, path, limit_bytes):
+    """保存 PNG；limit_bytes>0 时保证文件不超过它（优先缩小分辨率，保 RGBA 平滑边缘）。"""
+    img.save(path, optimize=True, compress_level=9)
+    if limit_bytes <= 0:
+        return
+    if os.path.getsize(path) <= limit_bytes:
+        return
+    cur = img
+    for _ in range(16):
+        w, h = cur.size
+        if min(w, h) <= 64:
+            break
+        cur = cur.resize((max(64, int(w * 0.88)), max(64, int(h * 0.88))), Image.LANCZOS)
+        cur.save(path, optimize=True, compress_level=9)
+        if os.path.getsize(path) <= limit_bytes:
+            return
+    if os.path.getsize(path) > limit_bytes:
+        try:
+            q = cur.quantize(colors=256, method=Image.FASTOCTREE)
+            q.save(path, optimize=True)
+        except Exception:
+            pass
 
 
 class App:
@@ -37,7 +69,44 @@ class App:
         self.bg = None
         self.shape = tk.StringVar(value="square")
         self.size_var = tk.StringVar(value="1024")
+        self.model_var = tk.StringVar(value=MODEL_FAST)
+        self.keep_hair = tk.BooleanVar(value=False)
+        self.out_cut = tk.BooleanVar(value=True)
+        self.out_bgcut = tk.BooleanVar(value=True)
+        self.out_sq = tk.BooleanVar(value=True)
+        self.out_ci = tk.BooleanVar(value=True)
+        self.size_limit = tk.StringVar(value="0")
         self.status = tk.StringVar(value="就绪")
+        # 修边（缩放 / 魔棒取样消除恢复）
+        self.edit_cuts = {}
+        self.sources = {}
+        self.undo_stack = {}
+        self.redo_stack = {}
+        self.edit_mode = False
+        self.edit_path = None
+        self.edit_scale = 1.0
+        self.edit_ox = 0.0
+        self.edit_oy = 0.0
+        self.wand_tool = tk.StringVar(value="erase")
+        self.wand_tol = tk.IntVar(value=24)
+        self.edit_tool = tk.StringVar(value="wand")   # wand / rect / poly
+        self.pen_curve = tk.BooleanVar(value=True)
+        self._pen_points = []                          # 图像坐标
+        self._pen_drag = None
+        self._rect_origin = None
+        self._rect_item = None
+        self._edit_photo = None
+        self._pan = None
+        self.edit_fullscreen = False
+        self._fs_geometry = ""
+        self._checker_cache = {}
+        self._draw_job = None
+        self._edit_bg_item = None
+        self._edit_cut_item = None
+        self._edit_bg_size = None
+        self._edit_cut_key = None
+        self._edit_cut_photo = None
+        self._edit_bg_photo = None
         self._photo = None
         self.hide_on_pick = tk.BooleanVar(value=True)
         self._hidden = False
@@ -46,9 +115,9 @@ class App:
         self._clip_last = core.clipboard_text()
         self._clip_stop = threading.Event()
 
-        root.title("头像工坊 v1.8.2  ·  背景调色 + 预览")
-        root.geometry("980x800")
-        root.minsize(960, 750)
+        root.title("头像工坊 v1.9.6  ·  背景调色 + 预览")
+        root.geometry("1080x860")
+        root.minsize(1000, 800)
 
         self._build_ui()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -68,10 +137,10 @@ class App:
             except Exception:
                 pass
 
-        outer = ttk.Frame(self.root, padding=10)
+        outer = self.outer = ttk.Frame(self.root, padding=10)
         outer.pack(fill="both", expand=True)
 
-        left = ttk.Frame(outer, width=300)
+        left = self.left = ttk.Frame(outer, width=300)
         left.pack(side="left", fill="y", padx=(0, 10))
         left.pack_propagate(False)
 
@@ -95,14 +164,55 @@ class App:
         ttk.Button(btns, text="移除", command=self.remove_current).grid(row=0, column=1, sticky="ew", padx=4)
         ttk.Button(btns, text="清空", command=self.clear_all).grid(row=0, column=2, sticky="ew")
 
-        right = ttk.Frame(outer)
+        right = self.right = ttk.Frame(outer)
         right.pack(side="left", fill="both", expand=True)
 
         self.canvas = tk.Canvas(right, width=PREVIEW, height=PREVIEW, bg="#f4f6f9",
                                 highlightthickness=1, highlightbackground="#d8dee8")
         self.canvas.pack(side="top", anchor="n")
+        self.canvas.bind("<Button-1>", self._canvas_click)
+        self.canvas.bind("<B1-Motion>", self._canvas_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._canvas_release)
+        self.canvas.bind("<Double-Button-1>", self._canvas_double)
+        self.canvas.bind("<ButtonPress-2>", self._pan_start)
+        self.canvas.bind("<B2-Motion>", self._pan_move)
+        self.canvas.bind("<ButtonPress-3>", self._pan_start)
+        self.canvas.bind("<B3-Motion>", self._pan_move)
+        self.canvas.bind("<MouseWheel>", self._wheel)
+        self.root.bind_all("<Control-z>", lambda e: self.undo_edit())
+        self.root.bind_all("<Control-Z>", lambda e: self.redo_edit())
+        self.root.bind_all("<Return>", self._on_return)
+        self.root.bind_all("<Control-f>", self._toggle_fullscreen_edit)
+        self.root.bind_all("<Control-F>", self._toggle_fullscreen_edit)
 
-        shape_row = ttk.Frame(right)
+        # 修边工具栏：默认隐藏，点「修边」出现（两行，普通窗口也放得下）
+        self.edit_bar = ttk.Frame(right)
+        self.edit_row1 = ttk.Frame(self.edit_bar)
+        self.edit_row1.pack(fill="x")
+        self.edit_row2 = ttk.Frame(self.edit_bar)
+        self.edit_row2.pack(fill="x", pady=(2, 0))
+        r1, r2 = self.edit_row1, self.edit_row2
+        ttk.Button(r1, text="＋", width=3, command=lambda: self.zoom_edit(1.25)).pack(side="left")
+        ttk.Button(r1, text="－", width=3, command=lambda: self.zoom_edit(0.8)).pack(side="left", padx=2)
+        ttk.Button(r1, text="适应", command=self.fit_edit).pack(side="left")
+        ttk.Separator(r1, orient="vertical").pack(side="left", fill="y", padx=6)
+        ttk.Radiobutton(r1, text="消除", value="erase", variable=self.wand_tool).pack(side="left")
+        ttk.Radiobutton(r1, text="恢复", value="restore", variable=self.wand_tool).pack(side="left", padx=(0, 6))
+        ttk.Label(r1, text="容差").pack(side="left")
+        ttk.Scale(r1, from_=0, to=120, variable=self.wand_tol, length=70).pack(side="left")
+        ttk.Button(r1, text="撤销", command=self.undo_edit).pack(side="left", padx=(8, 0))
+        ttk.Button(r1, text="重做", command=self.redo_edit).pack(side="left", padx=(4, 0))
+        ttk.Label(r2, text="工具").pack(side="left")
+        for text, val in (("魔棒", "wand"), ("框选", "rect"), ("钢笔", "poly")):
+            ttk.Radiobutton(r2, text=text, value=val, variable=self.edit_tool,
+                            command=self._on_tool_change).pack(side="left")
+        ttk.Checkbutton(r2, text="曲线", variable=self.pen_curve,
+                        command=self._draw_pen_preview).pack(side="left")
+        self.pen_close_btn = ttk.Button(r2, text="闭合", command=self._pen_close)
+        self.pen_close_btn.pack(side="left")
+        self.edit_status = ttk.Label(r2, textvariable=self.status, foreground="#4a5568")
+
+        shape_row = self.shape_row = ttk.Frame(right)
         shape_row.pack(fill="x", pady=(10, 4))
         ttk.Label(shape_row, text="形状").pack(side="left")
         ttk.Radiobutton(shape_row, text="方形", value="square", variable=self.shape,
@@ -113,8 +223,13 @@ class App:
         size_box = ttk.Combobox(shape_row, textvariable=self.size_var, width=8, state="readonly",
                                 values=("512", "768", "1024", "2048"))
         size_box.pack(side="left", padx=6)
+        ttk.Label(shape_row, text="模型").pack(side="left", padx=(10, 2))
+        self.model_box = ttk.Combobox(shape_row, textvariable=self.model_var, values=list(MODEL_MAP.keys()),
+                                      state="readonly", width=14)
+        self.model_box.pack(side="left")
+        self.model_box.bind("<<ComboboxSelected>>", self._on_model_change)
 
-        color_row = ttk.Frame(right)
+        color_row = self.color_row = ttk.Frame(right)
         color_row.pack(fill="x", pady=4)
         ttk.Label(color_row, text="背景色").pack(side="left")
         self.swatch = tk.Canvas(color_row, width=40, height=40, highlightthickness=1,
@@ -132,7 +247,7 @@ class App:
         ttk.Button(color_row, text="调色板", command=self.pick_with_dialog).pack(side="left", padx=6)
         ttk.Button(color_row, text="取色器吸色", command=self.pick_with_app).pack(side="left")
 
-        quick_row = ttk.Frame(right)
+        quick_row = self.quick_row = ttk.Frame(right)
         quick_row.pack(fill="x", pady=(2, 0))
         ttk.Label(quick_row, text="快速").pack(side="left")
         ttk.Button(quick_row, text="透明", command=self.set_transparent).pack(side="left", padx=(8, 4))
@@ -140,20 +255,36 @@ class App:
                    command=lambda: self.set_color((255, 255, 255))).pack(side="left")
         ttk.Checkbutton(quick_row, text="取色时隐藏本窗口和命令行",
                         variable=self.hide_on_pick).pack(side="left", padx=(10, 0))
-        ttk.Label(quick_row, text="   可粘 #RRGGBB",
-                  foreground="#8a94a6").pack(side="left", padx=8)
+        self.hair_box = ttk.Checkbutton(quick_row, text="保留发丝", variable=self.keep_hair,
+                                        command=self._on_hair_change)
+        self.hair_box.pack(side="left", padx=(10, 0))
 
-        bottom = ttk.Frame(right)
+        out_row = self.out_row = ttk.Frame(right)
+        out_row.pack(fill="x", pady=(2, 0))
+        ttk.Label(out_row, text="输出").pack(side="left")
+        ttk.Checkbutton(out_row, text="抠图", variable=self.out_cut).pack(side="left", padx=(6, 0))
+        ttk.Checkbutton(out_row, text="带底色", variable=self.out_bgcut).pack(side="left")
+        ttk.Checkbutton(out_row, text="方形头像", variable=self.out_sq).pack(side="left")
+        ttk.Checkbutton(out_row, text="圆形头像", variable=self.out_ci).pack(side="left")
+        ttk.Label(out_row, text="   每个文件 ≤").pack(side="left")
+        ttk.Spinbox(out_row, from_=0, to=500, width=5, textvariable=self.size_limit).pack(side="left")
+        ttk.Label(out_row, text=" MB（0=不限）").pack(side="left")
+
+        bottom = self.bottom = ttk.Frame(right)
         bottom.pack(fill="x", pady=(10, 0))
+        self.start_btn = ttk.Button(bottom, text="开始抠图", command=self.start_cut)
+        self.start_btn.pack(side="left")
         self.save_btn = ttk.Button(bottom, text="保存全部", command=self.save_all)
-        self.save_btn.pack(side="left")
+        self.save_btn.pack(side="left", padx=(8, 0))
         ttk.Button(bottom, text="刷新预览", command=self.refresh_preview).pack(side="left", padx=8)
-        ttk.Label(bottom, textvariable=self.status, foreground="#4a5568").pack(side="left", padx=12)
+        self.edit_btn = ttk.Button(bottom, text="修边", command=self.toggle_edit)
+        self.edit_btn.pack(side="left")
+        ttk.Label(bottom, textvariable=self.status, foreground="#4a5568").pack(side="left", padx=10)
 
         # 保存结果：直接显示在窗口内，不弹窗
         self.save_info = tk.StringVar(value="")
         self.save_info_lbl = ttk.Label(right, textvariable=self.save_info, foreground="#2f7d4f",
-                                       wraplength=620, justify="left")
+                                       wraplength=720, justify="left")
         self.save_info_lbl.pack(fill="x", pady=(6, 0))
 
         self._draw_swatch()
@@ -175,7 +306,8 @@ class App:
             self.listbox.insert("end", "  " + os.path.basename(p))
         if not self.listbox.curselection():
             self.listbox.selection_set(0)
-        self.start_cut()
+        self.refresh_preview()
+        self.status.set(f"已添加 {len(self.files)} 张 · 设置好后点「开始抠图」")
 
     def remove_current(self):
         sel = self.listbox.curselection()
@@ -196,6 +328,7 @@ class App:
         self.cuts.clear()
         self.listbox.delete(0, "end")
         self.canvas.delete("all")
+        self._reset_edit_items()
         self.status.set("就绪")
         self.refresh_preview()
 
@@ -206,46 +339,99 @@ class App:
         return self.files[0] if self.files else None
 
     def select_current(self):
+        if self.edit_mode:
+            p = self.current()
+            if p and p in self.edit_cuts:
+                self.edit_path = p
+                self.fit_edit()
+                self.draw_edit()
+            return
         self.refresh_preview()
 
     # ---------------- 抠图 ----------------
     def start_cut(self):
         if self.busy:
             return
+        if not self.files:
+            self.status.set("先添加图片")
+            return
         todo = [p for p in self.files if p not in self.cuts]
         if not todo:
             self.refresh_preview()
             return
         self.busy = True
+        self.start_btn.state(["disabled"])
         self.save_btn.state(["disabled"])
+        self.model_box.configure(state="disabled")
+        self.hair_box.configure(state="disabled")
         self.status.set("正在抠图…")
         threading.Thread(target=self._cut_worker, args=(todo,), daemon=True).start()
 
     def _cut_worker(self, todo):
         try:
             if self.session is None:
-                log("加载模型…")
-                self.session = core.load_session("isnet-anime")
+                model = MODEL_MAP.get(self.model_var.get(), "isnet-anime")
+                log("加载模型… " + model + ("（保留发丝）" if self.keep_hair.get() else ""))
+                self.session = core.load_session(model)
                 log("模型就绪")
             for i, p in enumerate(todo, 1):
                 log(f"抠图 {i}/{len(todo)} {os.path.basename(p)}")
                 self.ui(self.status.set, f"正在抠图… {i}/{len(todo)}  {os.path.basename(p)}")
-                self.cuts[p] = core.cut_one(p, self.session)
+                trimmed, full, src = core.cut_one_full(p, self.session, keep_hair=self.keep_hair.get())
+                self.cuts[p] = trimmed
+                self.edit_cuts[p] = full
+                self.sources[p] = src
             log("抠图完成")
             self.ui(self._cut_done)
         except Exception as e:
             traceback.print_exc()
             self.ui(self._cut_failed, str(e))
 
+    def _recut_all(self, why):
+        self.session = None
+        self.edit_cuts.clear()
+        self.sources.clear()
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self._cancel_selection()
+        if self.edit_mode:
+            if self.edit_fullscreen:
+                self._exit_fullscreen_edit()
+            self.edit_mode = False
+            self.edit_btn.configure(text="修边")
+            self.edit_bar.pack_forget()
+        if self.cuts:
+            self.cuts.clear()
+        self.refresh_preview()
+        self.status.set(why + "；点「开始抠图」")
+
+    def _on_model_change(self, event=None):
+        if self.busy:
+            self.status.set("正在抠图，稍后再切换模型")
+            return
+        self._recut_all("已切换模型")
+
+    def _on_hair_change(self):
+        if self.busy:
+            self.status.set("正在抠图，稍后再切换发丝模式")
+            return
+        self._recut_all("已切换发丝模式")
+
     def _cut_done(self):
         self.busy = False
+        self.start_btn.state(["!disabled"])
         self.save_btn.state(["!disabled"])
+        self.model_box.configure(state="readonly")
+        self.hair_box.configure(state="normal")
         self.status.set(f"抠好 {len(self.files)} 张 · 调色后点保存")
         self.refresh_preview()
 
     def _cut_failed(self, msg):
         self.busy = False
+        self.start_btn.state(["!disabled"])
         self.save_btn.state(["!disabled"])
+        self.model_box.configure(state="readonly")
+        self.hair_box.configure(state="normal")
         self.status.set("抠图失败：" + msg)
         self._error("抠图失败", msg)
 
@@ -296,7 +482,14 @@ class App:
         self.root.destroy()
 
     def _on_escape(self, event=None):
-        """任意位置按 Esc：取色器 / 本窗口一起关。"""
+        """任意位置按 Esc：有未完成的选区先取消；全屏修图先回窗口；否则取色器 / 本窗口一起关。"""
+        if self.edit_mode and (self._pen_points or self._rect_origin):
+            self._cancel_selection()
+            self.status.set("已取消选区")
+            return "break"
+        if self.edit_fullscreen:
+            self._exit_fullscreen_edit()
+            return "break"
         self.on_close()
         return "break"
 
@@ -317,12 +510,18 @@ class App:
         return ci if self.shape.get() == "circle" else sq
 
     def refresh_preview(self):
+        if self.edit_mode:
+            self.draw_edit()
+            return
         img = self.compose_preview()
         self.canvas.delete("all")
+        self._reset_edit_items()
         if img is None:
             if self.files:
-                self.canvas.create_text(PREVIEW // 2, PREVIEW // 2, text="正在抠图…",
-                                        fill="#8a94a6", font=("Microsoft YaHei UI", 12))
+                self.canvas.create_text(PREVIEW // 2, PREVIEW // 2 - 12, text="点下面「开始抠图」",
+                                        fill="#8a94a6", font=("Microsoft YaHei UI", 13))
+                self.canvas.create_text(PREVIEW // 2, PREVIEW // 2 + 16, text="先设好模型 / 保留发丝",
+                                        fill="#a8b0bf", font=("Microsoft YaHei UI", 11))
             else:
                 self.canvas.create_text(PREVIEW // 2, PREVIEW // 2 - 14,
                                         text="把图片拖到「头像工坊.bat」上",
@@ -336,14 +535,586 @@ class App:
         self._photo = ImageTk.PhotoImage(base.convert("RGB"))
         self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
 
-    def _checker(self):
-        im = Image.new("RGB", (PREVIEW, PREVIEW), (255, 255, 255))
-        tile = Image.new("RGB", (CHECKER, CHECKER), (232, 236, 243))
-        for y in range(0, PREVIEW, CHECKER):
-            for x in range(0, PREVIEW, CHECKER):
-                if ((x // CHECKER) + (y // CHECKER)) % 2:
-                    im.paste(tile, (x, y))
-        return im.convert("RGBA")
+    def _checker(self, w=PREVIEW, h=PREVIEW):
+        key = (w, h)
+        cached = self._checker_cache.get(key)
+        if cached is None:
+            arr = np.full((h, w, 3), 255, dtype=np.uint8)
+            ys = (np.arange(h) // CHECKER)[:, None]
+            xs = (np.arange(w) // CHECKER)[None, :]
+            mask = ((ys + xs) % 2) == 1
+            arr[mask] = (232, 236, 243)
+            cached = Image.fromarray(arr, "RGB").convert("RGBA")
+            if len(self._checker_cache) > 4:
+                self._checker_cache.clear()
+            self._checker_cache[key] = cached
+        return cached.copy()
+
+    # ---------------- 修边 ----------------
+    def toggle_edit(self):
+        if self.busy:
+            self.status.set("正在抠图，稍后再修边")
+            return
+        p = self.current()
+        if not self.edit_mode:
+            if not p or p not in self.edit_cuts:
+                self.status.set("先添加图片并等抠图完成")
+                return
+            self.edit_mode = True
+            self.edit_path = p
+            self.edit_btn.configure(text="完成")
+            self.edit_bar.pack(after=self.canvas, fill="x", pady=(4, 0))
+            self.fit_edit()
+            self._on_tool_change()
+        else:
+            if self.edit_fullscreen:
+                self._exit_fullscreen_edit()
+            self.edit_mode = False
+            self._cancel_selection()
+            self.edit_btn.configure(text="修边")
+            self.edit_bar.pack_forget()
+            if p and p in self.edit_cuts:
+                self.cuts[p] = core.trim(self.edit_cuts[p])
+            self.status.set("已退出修边")
+            self.refresh_preview()
+
+    def fit_edit(self):
+        p = self.edit_path or self.current()
+        if not p or p not in self.edit_cuts:
+            return
+        w, h = self.edit_cuts[p].size
+        cw, ch = self._canvas_size()
+        self.edit_scale = min(cw / w, ch / h)
+        self.edit_ox = (cw - w * self.edit_scale) / 2
+        self.edit_oy = (ch - h * self.edit_scale) / 2
+        self.draw_edit()
+
+    def zoom_edit(self, factor):
+        if not self.edit_mode:
+            return
+        cw, ch = self._canvas_size()
+        cx = cw / 2
+        cy = ch / 2
+        ix = (cx - self.edit_ox) / self.edit_scale
+        iy = (cy - self.edit_oy) / self.edit_scale
+        self.edit_scale = min(4.0, max(0.05, self.edit_scale * factor))
+        self.edit_ox = cx - ix * self.edit_scale
+        self.edit_oy = cy - iy * self.edit_scale
+        self._schedule_edit_draw()
+
+    def _reset_edit_items(self):
+        self._edit_bg_item = None
+        self._edit_cut_item = None
+        self._edit_bg_size = None
+        self._edit_cut_key = None
+
+    def draw_edit(self):
+        p = self.edit_path or self.current()
+        cw, ch = self._canvas_size()
+        if not p or p not in self.edit_cuts:
+            self.canvas.delete("all")
+            self._reset_edit_items()
+            self.canvas.create_text(cw // 2, ch // 2, text="没有可修边的图片",
+                                    fill="#8a94a6", font=("Microsoft YaHei UI", 12))
+            return
+        full = self.edit_cuts[p]
+        w, h = full.size
+        sw = max(1, int(round(w * self.edit_scale)))
+        sh = max(1, int(round(h * self.edit_scale)))
+        if sw * sh <= EDIT_LOW_PX:
+            self._draw_edit_low(full, sw, sh, cw, ch)
+        else:
+            self._draw_edit_compose(full, w, h, cw, ch)
+        self._draw_image_frame(w, h)
+        self._draw_pen_preview()
+
+    def _draw_image_frame(self, w, h):
+        """图片边界框：窗口和全屏修边都显示，平移/缩放时跟着走。"""
+        self.canvas.delete("imgframe")
+        x0 = self.edit_ox
+        y0 = self.edit_oy
+        x1 = x0 + w * self.edit_scale
+        y1 = y0 + h * self.edit_scale
+        self.canvas.create_rectangle(x0, y0, x1, y1, outline="#4a7dbd", width=2,
+                                     tags="imgframe")
+
+    def _draw_edit_low(self, full, sw, sh, cw, ch):
+        """低倍率：棋盘格/底色一层 + 透明抠图一层，拖动只改坐标，不重采样。"""
+        if self._edit_bg_item is None or self._edit_bg_size != (cw, ch):
+            self.canvas.delete("all")
+            self._reset_edit_items()
+            if self.bg:
+                base = Image.new("RGBA", (cw, ch), self.bg)
+            else:
+                base = self._checker(cw, ch)
+            self._edit_bg_photo = ImageTk.PhotoImage(base.convert("RGB"))
+            self._edit_bg_item = self.canvas.create_image(0, 0, anchor="nw", image=self._edit_bg_photo)
+            self._edit_bg_size = (cw, ch)
+            self._edit_cut_item = self.canvas.create_image(0, 0, anchor="nw")
+        key = (id(full), sw, sh)
+        if self._edit_cut_key != key:
+            scaled = full.resize((sw, sh), Image.BILINEAR)
+            self._edit_cut_photo = ImageTk.PhotoImage(scaled)
+            self._edit_cut_key = key
+            self.canvas.itemconfigure(self._edit_cut_item, image=self._edit_cut_photo)
+        self.canvas.coords(self._edit_cut_item, self.edit_ox, self.edit_oy)
+        self.canvas.tag_raise(self._edit_cut_item)
+
+    def _edit_low_active(self):
+        p = self.edit_path
+        if not p or p not in self.edit_cuts or self._edit_cut_item is None:
+            return False
+        w, h = self.edit_cuts[p].size
+        return int(w * self.edit_scale) * int(h * self.edit_scale) <= EDIT_LOW_PX
+
+    def _draw_edit_compose(self, full, w, h, cw, ch):
+        self.canvas.delete("all")
+        self._reset_edit_items()
+        s = self.edit_scale
+        x0 = max(0, int(math.floor(-self.edit_ox / s)))
+        y0 = max(0, int(math.floor(-self.edit_oy / s)))
+        x1 = min(w, int(math.ceil((cw - self.edit_ox) / s)))
+        y1 = min(h, int(math.ceil((ch - self.edit_oy) / s)))
+        if self.bg:
+            base = Image.new("RGBA", (cw, ch), self.bg)
+        else:
+            base = self._checker(cw, ch)
+        if x1 > x0 and y1 > y0:
+            crop = full.crop((x0, y0, x1, y1))
+            tw = max(1, int(round((x1 - x0) * s)))
+            th = max(1, int(round((y1 - y0) * s)))
+            crop = crop.resize((tw, th), Image.BILINEAR)
+            px = int(round(self.edit_ox + x0 * s))
+            py = int(round(self.edit_oy + y0 * s))
+            if px < 0:
+                crop = crop.crop((-px, 0, tw, th)); tw = crop.width; px = 0
+            if py < 0:
+                crop = crop.crop((0, -py, tw, th)); th = crop.height; py = 0
+            if px + tw > cw:
+                crop = crop.crop((0, 0, cw - px, th)); tw = crop.width
+            if py + th > ch:
+                crop = crop.crop((0, 0, tw, ch - py)); th = crop.height
+            if tw > 0 and th > 0:
+                base.alpha_composite(crop, (px, py))
+        self._edit_photo = ImageTk.PhotoImage(base.convert("RGB"))
+        self.canvas.create_image(0, 0, anchor="nw", image=self._edit_photo)
+
+    def _pan_start(self, e):
+        if self.edit_mode:
+            self._pan = (e.x, e.y)
+
+    def _pan_move(self, e):
+        if not self.edit_mode or not self._pan:
+            return
+        dx = e.x - self._pan[0]
+        dy = e.y - self._pan[1]
+        self._pan = (e.x, e.y)
+        self.edit_ox += dx
+        self.edit_oy += dy
+        if self._edit_low_active():
+            self.canvas.coords(self._edit_cut_item, self.edit_ox, self.edit_oy)
+            p = self.edit_path
+            if p and p in self.edit_cuts:
+                w, h = self.edit_cuts[p].size
+                self._draw_image_frame(w, h)
+            self._draw_pen_preview()
+        else:
+            self._schedule_edit_draw()
+
+    def _wheel(self, e):
+        if not self.edit_mode:
+            return
+        f = 1.2 if e.delta > 0 else 0.8
+        ix = (e.x - self.edit_ox) / self.edit_scale
+        iy = (e.y - self.edit_oy) / self.edit_scale
+        self.edit_scale = min(4.0, max(0.05, self.edit_scale * f))
+        self.edit_ox = e.x - ix * self.edit_scale
+        self.edit_oy = e.y - iy * self.edit_scale
+        self._schedule_edit_draw()
+
+    # ---------------- 全屏修图 ----------------
+    def _schedule_edit_draw(self):
+        if self._draw_job is not None:
+            return
+        self._draw_job = self.root.after(16, self._run_edit_draw)
+
+    def _run_edit_draw(self):
+        self._draw_job = None
+        self.draw_edit()
+
+    def _canvas_size(self):
+        w = self.canvas.winfo_width()
+        h = self.canvas.winfo_height()
+        if w <= 1 or h <= 1:
+            return PREVIEW, PREVIEW
+        return w, h
+
+    def _toggle_fullscreen_edit(self, event=None):
+        if not self.edit_mode:
+            self.status.set("先点「修边」，再按 Ctrl+F 全屏")
+            return "break"
+        if self.edit_fullscreen:
+            self._exit_fullscreen_edit()
+        else:
+            self._enter_fullscreen_edit()
+        return "break"
+
+    def _enter_fullscreen_edit(self):
+        if self.edit_fullscreen:
+            return
+        self.edit_fullscreen = True
+        self._fs_geometry = self.root.geometry()
+        self.root.attributes("-fullscreen", True)
+        for w in (self.left, self.shape_row, self.color_row, self.quick_row, self.out_row,
+                  self.bottom, self.save_info_lbl):
+            w.pack_forget()
+        self.canvas.pack_forget()
+        self.canvas.pack(side="top", fill="both", expand=True)
+        self.edit_bar.pack_forget()
+        self.edit_bar.pack(side="bottom", fill="x", pady=(4, 4))
+        self.edit_status.pack(side="left", padx=8)
+        self.root.update_idletasks()
+        self.fit_edit()
+        self.status.set("全屏修图：Ctrl+F 回窗口")
+
+    def _exit_fullscreen_edit(self):
+        if not self.edit_fullscreen:
+            return
+        self.edit_fullscreen = False
+        self.edit_status.pack_forget()
+        self.root.attributes("-fullscreen", False)
+        if self._fs_geometry:
+            self.root.geometry(self._fs_geometry)
+        self.canvas.pack_forget()
+        self.canvas.pack(side="top", anchor="n")
+        self.edit_bar.pack_forget()
+        self.edit_bar.pack(after=self.canvas, fill="x", pady=(4, 0))
+        self.left.pack(side="left", fill="y", padx=(0, 10), before=self.right)
+        self.shape_row.pack(fill="x", pady=(10, 4))
+        self.color_row.pack(fill="x", pady=4)
+        self.quick_row.pack(fill="x", pady=(2, 0))
+        self.out_row.pack(fill="x", pady=(2, 0))
+        self.bottom.pack(fill="x", pady=(10, 0))
+        self.save_info_lbl.pack(fill="x", pady=(6, 0))
+        self.root.update_idletasks()
+        self.fit_edit()
+        self.status.set("已回到窗口修图")
+
+    # ---------------- 选区工具 ----------------
+    def _on_tool_change(self):
+        self._cancel_selection()
+        hints = {
+            "wand": "魔棒：左键取样（消除/恢复）",
+            "rect": "框选：拖出矩形后松开",
+            "poly": "钢笔：拖点可移动，双击/回车闭合",
+        }
+        self.status.set(hints.get(self.edit_tool.get(), "修边"))
+
+    def _on_return(self, event=None):
+        if self.edit_mode and self.edit_tool.get() == "poly" and self._pen_points:
+            self._pen_close()
+            return "break"
+
+    def _canvas_click(self, e):
+        if not self.edit_mode:
+            return
+        tool = self.edit_tool.get()
+        if tool == "wand":
+            self._wand_click(e)
+        elif tool == "rect":
+            self._rect_start(e)
+        elif tool == "poly":
+            self._pen_add(e)
+
+    def _canvas_drag(self, e):
+        if not self.edit_mode:
+            return
+        if self.edit_tool.get() == "rect":
+            self._rect_move(e)
+        elif self.edit_tool.get() == "poly" and self._pen_drag is not None:
+            ix = (e.x - self.edit_ox) / self.edit_scale
+            iy = (e.y - self.edit_oy) / self.edit_scale
+            self._pen_points[self._pen_drag] = (ix, iy)
+            self._draw_pen_preview()
+
+    def _canvas_release(self, e):
+        if not self.edit_mode:
+            return
+        if self.edit_tool.get() == "rect":
+            self._rect_end(e)
+        elif self.edit_tool.get() == "poly":
+            self._pen_drag = None
+
+    def _canvas_double(self, e):
+        if not self.edit_mode:
+            return
+        if self.edit_tool.get() == "poly":
+            self._pen_close()
+
+    def _cancel_selection(self):
+        self._pen_points = []
+        self._pen_drag = None
+        self._rect_origin = None
+        self._rect_item = None
+        try:
+            self.canvas.delete("selpreview")
+        except Exception:
+            pass
+
+    def _rect_start(self, e):
+        self._rect_origin = (e.x, e.y)
+        self.canvas.delete("selpreview")
+        self._rect_item = self.canvas.create_rectangle(e.x, e.y, e.x, e.y, outline="#ff5a5a",
+                                                       width=2, dash=(5, 3), tags="selpreview")
+
+    def _rect_move(self, e):
+        if not self._rect_origin or not self._rect_item:
+            return
+        x0, y0 = self._rect_origin
+        self.canvas.coords(self._rect_item, x0, y0, e.x, e.y)
+
+    def _rect_end(self, e):
+        if not self._rect_origin:
+            return
+        x0, y0 = self._rect_origin
+        x1, y1 = e.x, e.y
+        self._rect_origin = None
+        self._rect_item = None
+        self.canvas.delete("selpreview")
+        if abs(x1 - x0) < 2 or abs(y1 - y0) < 2:
+            return
+        pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        self._apply_canvas_selection(pts)
+
+    def _apply_canvas_selection(self, pts):
+        p = self.edit_path
+        if not p:
+            return
+        img_pts = [((x - self.edit_ox) / self.edit_scale, (y - self.edit_oy) / self.edit_scale)
+                   for x, y in pts]
+        self._apply_selection(img_pts, smooth=False)
+
+    def _pen_add(self, e):
+        p = self.edit_path
+        if not p or p not in self.edit_cuts:
+            return
+        ix = (e.x - self.edit_ox) / self.edit_scale
+        iy = (e.y - self.edit_oy) / self.edit_scale
+        # 点在已有控制点上 → 拖拽它（控制点允许在画面外）
+        for i, (px, py) in enumerate(self._pen_points):
+            cx = self.edit_ox + px * self.edit_scale
+            cy = self.edit_oy + py * self.edit_scale
+            if math.hypot(e.x - cx, e.y - cy) <= 8:
+                self._pen_drag = i
+                return
+        self._pen_points.append((ix, iy))
+        self._draw_pen_preview()
+
+    def _pen_close(self):
+        if not self.edit_mode or self.edit_tool.get() != "poly":
+            return
+        self._pen_drag = None
+        pts = list(self._pen_points)
+        while len(pts) >= 2 and math.hypot(pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1]) < 1.0:
+            pts.pop()
+        self._pen_points = []
+        self.canvas.delete("selpreview")
+        if len(pts) < 3:
+            self.status.set("钢笔：至少点 3 个点再闭合")
+            return
+        self._apply_selection(pts, smooth=self.pen_curve.get())
+
+    @staticmethod
+    def _smooth_points(pts, samples=10):
+        n = len(pts)
+        out = []
+        for i in range(n):
+            p0 = pts[(i - 1) % n]
+            p1 = pts[i]
+            p2 = pts[(i + 1) % n]
+            p3 = pts[(i + 2) % n]
+            for j in range(samples):
+                t = j / samples
+                t2 = t * t
+                t3 = t2 * t
+                x = 0.5 * (2 * p1[0] + (-p0[0] + p2[0]) * t
+                           + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2
+                           + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3)
+                y = 0.5 * (2 * p1[1] + (-p0[1] + p2[1]) * t
+                           + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2
+                           + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3)
+                out.append((x, y))
+        return out
+
+    def _draw_pen_preview(self):
+        self.canvas.delete("selpreview")
+        if not self.edit_mode or self.edit_tool.get() != "poly" or not self._pen_points:
+            return
+        pts = self._pen_points
+        if self.pen_curve.get() and len(pts) >= 3:
+            pts = self._smooth_points(pts)
+        coords = []
+        for x, y in pts:
+            coords.append(self.edit_ox + x * self.edit_scale)
+            coords.append(self.edit_oy + y * self.edit_scale)
+        if len(coords) >= 4:
+            line = coords + coords[:2] if len(pts) >= 3 else coords
+            self.canvas.create_line(*line, fill="#ff5a5a", width=2, dash=(5, 3), tags="selpreview")
+        for x, y in self._pen_points:
+            cx = self.edit_ox + x * self.edit_scale
+            cy = self.edit_oy + y * self.edit_scale
+            self.canvas.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, outline="#ff5a5a",
+                                    width=2, tags="selpreview")
+
+    def _apply_selection(self, pts, smooth=False):
+        p = self.edit_path
+        if not p or p not in self.edit_cuts:
+            return
+        full = self.edit_cuts[p]
+        src = self.sources[p]
+        w, h = full.size
+        if smooth and len(pts) >= 3:
+            pts = self._smooth_points(pts)
+        if len(pts) < 3:
+            self.status.set("选区太小")
+            return
+        poly = []
+        for x, y in pts:
+            # 不裁到画面内：允许控制点在画面外，PIL 会自然裁切多边形
+            poly.append((int(round(x)), int(round(y))))
+        mask_img = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(mask_img).polygon(poly, fill=255)
+        mask = np.array(mask_img) > 0
+        if not mask.any():
+            return
+        arr = np.array(full)
+        srcarr = np.array(src)
+        ys, xs = np.where(mask)
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        x0, x1 = int(xs.min()), int(xs.max()) + 1
+        before_a = arr[y0:y1, x0:x1, 3].copy()
+        before_rgb = arr[y0:y1, x0:x1, :3].copy()
+        if self.wand_tool.get() == "erase":
+            arr[mask, 3] = 0
+            msg = "已消除选区（Ctrl+Z 撤销）"
+        else:
+            arr[mask, :3] = srcarr[mask, :3]
+            arr[mask, 3] = 255
+            msg = "已恢复选区（Ctrl+Z 撤销）"
+        self.edit_cuts[p] = Image.fromarray(arr, "RGBA")
+        self.cuts[p] = core.trim(self.edit_cuts[p])
+        self.undo_stack.setdefault(p, []).append((x0, y0, before_a, before_rgb))
+        if len(self.undo_stack[p]) > 20:
+            self.undo_stack[p].pop(0)
+        self.redo_stack.pop(p, None)
+        self.status.set(msg)
+        self.draw_edit()
+
+    def _wand_click(self, e):
+        if not self.edit_mode:
+            return
+        p = self.edit_path
+        if not p or p not in self.edit_cuts:
+            return
+        full = self.edit_cuts[p]
+        src = self.sources[p]
+        w, h = full.size
+        ix = int((e.x - self.edit_ox) / self.edit_scale)
+        iy = int((e.y - self.edit_oy) / self.edit_scale)
+        if not (0 <= ix < w and 0 <= iy < h):
+            return
+        arr = np.array(full)
+        srcarr = np.array(src)
+        alpha = arr[..., 3]
+        tol = float(self.wand_tol.get())
+        tool = self.wand_tool.get()
+        if tool == "erase":
+            if alpha[iy, ix] <= 0:
+                self.status.set("这里是完全透明的：切到「恢复」或先恢复再消除")
+                return
+            # 用原图颜色取样：半透明像素也有真实颜色，按连通域整块消除
+            sample = srcarr[iy, ix, :3].astype(np.int16)
+            diff = np.abs(srcarr[..., :3].astype(np.int16) - sample).max(axis=2)
+            mask = (alpha > 0) & (diff <= tol)
+        else:
+            if alpha[iy, ix] >= 255:
+                self.status.set("这里已经是实心的：切到「消除」再点")
+                return
+            sample = srcarr[iy, ix, :3].astype(np.int16)
+            diff = np.abs(srcarr[..., :3].astype(np.int16) - sample).max(axis=2)
+            mask = (alpha < 255) & (diff <= tol)
+        from scipy import ndimage
+        lab, n = ndimage.label(mask)
+        cid = int(lab[iy, ix])
+        if cid == 0:
+            return
+        target = lab == cid
+        ys, xs = np.where(target)
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        x0, x1 = int(xs.min()), int(xs.max()) + 1
+        before_a = arr[y0:y1, x0:x1, 3].copy()
+        before_rgb = arr[y0:y1, x0:x1, :3].copy()
+        if tool == "erase":
+            arr[target, 3] = 0
+            msg = "已消除一块（Ctrl+Z 撤销）"
+        else:
+            arr[target, :3] = srcarr[target, :3]
+            arr[target, 3] = 255
+            msg = "已恢复一块（Ctrl+Z 撤销）"
+        self.edit_cuts[p] = Image.fromarray(arr, "RGBA")
+        self.cuts[p] = core.trim(self.edit_cuts[p])
+        self.undo_stack.setdefault(p, []).append((x0, y0, before_a, before_rgb))
+        if len(self.undo_stack[p]) > 20:
+            self.undo_stack[p].pop(0)
+        self.redo_stack.pop(p, None)
+        self.status.set(msg)
+        self.draw_edit()
+
+    def undo_edit(self):
+        if not self.edit_mode:
+            return
+        p = self.edit_path
+        stack = self.undo_stack.get(p)
+        if not stack:
+            self.status.set("没有可撤销的修边")
+            return
+        x0, y0, a0, rgb0 = stack.pop()
+        arr = np.array(self.edit_cuts[p])
+        hh, ww = a0.shape
+        cur_a = arr[y0:y0 + hh, x0:x0 + ww, 3].copy()
+        cur_rgb = arr[y0:y0 + hh, x0:x0 + ww, :3].copy()
+        self.redo_stack.setdefault(p, []).append((x0, y0, cur_a, cur_rgb))
+        if len(self.redo_stack[p]) > 20:
+            self.redo_stack[p].pop(0)
+        arr[y0:y0 + hh, x0:x0 + ww, 3] = a0
+        arr[y0:y0 + hh, x0:x0 + ww, :3] = rgb0
+        self.edit_cuts[p] = Image.fromarray(arr, "RGBA")
+        self.cuts[p] = core.trim(self.edit_cuts[p])
+        self.status.set("已撤销（Ctrl+Shift+Z 重做）")
+        self.draw_edit()
+
+    def redo_edit(self):
+        if not self.edit_mode:
+            return
+        p = self.edit_path
+        stack = self.redo_stack.get(p)
+        if not stack:
+            self.status.set("没有可重做的")
+            return
+        x0, y0, a0, rgb0 = stack.pop()
+        arr = np.array(self.edit_cuts[p])
+        hh, ww = a0.shape
+        cur_a = arr[y0:y0 + hh, x0:x0 + ww, 3].copy()
+        cur_rgb = arr[y0:y0 + hh, x0:x0 + ww, :3].copy()
+        self.undo_stack.setdefault(p, []).append((x0, y0, cur_a, cur_rgb))
+        if len(self.undo_stack[p]) > 20:
+            self.undo_stack[p].pop(0)
+        arr[y0:y0 + hh, x0:x0 + ww, 3] = a0
+        arr[y0:y0 + hh, x0:x0 + ww, :3] = rgb0
+        self.edit_cuts[p] = Image.fromarray(arr, "RGBA")
+        self.cuts[p] = core.trim(self.edit_cuts[p])
+        self.status.set("已重做")
+        self.draw_edit()
 
     # ---------------- 颜色 ----------------
     def _draw_swatch(self):
@@ -521,8 +1292,21 @@ class App:
             self._info("提示", "先添加图片。")
             return
         if any(p not in self.cuts for p in self.files):
-            self._info("提示", "还有图片没抠完，稍等一下。")
+            self._info("提示", "还有图片没抠，先点「开始抠图」。")
             return
+        want_cut = self.out_cut.get()
+        want_bg = self.out_bgcut.get()
+        want_sq = self.out_sq.get()
+        want_ci = self.out_ci.get()
+        if not (want_cut or want_bg or want_sq or want_ci):
+            self._info("提示", "至少勾选一种输出。")
+            return
+        try:
+            limit_mb = float(self.size_limit.get())
+        except Exception:
+            limit_mb = 0.0
+        limit_mb = max(0.0, limit_mb)
+        limit_bytes = int(limit_mb * 1024 * 1024)
         size = int(self.size_var.get())
         bg = self.bg
         files = list(self.files)
@@ -531,39 +1315,52 @@ class App:
         self.save_info.set("")
 
         def worker():
-            saved, fails = [], []
+            saved_files, dirs, fails = [], set(), []
             for p in files:
                 try:
                     outdir = core.default_outdir(p)
                     name = os.path.splitext(os.path.basename(p))[0]
                     cut = self.cuts[p]
-                    cut.save(os.path.join(outdir, f"{name}_抠图.png"))
-                    if bg is not None:
+                    if want_cut:
+                        fp = os.path.join(outdir, f"{name}_抠图.png")
+                        save_limited(cut, fp, limit_bytes)
+                        saved_files.append(fp)
+                    if want_bg and bg is not None:
                         flat = Image.new("RGBA", cut.size, bg)
                         flat.alpha_composite(cut)
-                        flat.save(os.path.join(outdir, f"{name}_抠图_带底色.png"))
-                    sq, ci = core.build_avatars(cut, size=size, bg=bg)
-                    sq.save(os.path.join(outdir, f"{name}_头像_方形{size}.png"))
-                    ci.save(os.path.join(outdir, f"{name}_头像_圆形{size}.png"))
-                    saved.append(outdir)
+                        fp = os.path.join(outdir, f"{name}_抠图_带底色.png")
+                        save_limited(flat, fp, limit_bytes)
+                        saved_files.append(fp)
+                    if want_sq or want_ci:
+                        sq, ci = core.build_avatars(cut, size=size, bg=bg)
+                        if want_sq:
+                            fp = os.path.join(outdir, f"{name}_头像_方形{size}.png")
+                            save_limited(sq, fp, limit_bytes)
+                            saved_files.append(fp)
+                        if want_ci:
+                            fp = os.path.join(outdir, f"{name}_头像_圆形{size}.png")
+                            save_limited(ci, fp, limit_bytes)
+                            saved_files.append(fp)
+                    dirs.add(outdir)
                 except Exception as e:
                     traceback.print_exc()
                     fails.append(f"{os.path.basename(p)}: {e}")
-            dirs = sorted(set(saved))
-            self.ui(self._save_done, len(saved), dirs, fails)
+            self.ui(self._save_done, len(saved_files), sorted(dirs), fails, limit_mb)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _save_done(self, n, dirs, fails):
+    def _save_done(self, n, dirs, fails, limit_mb=0):
         """把保存结果写进窗口内的文字（不弹窗）。"""
         self.save_btn.state(["!disabled"])
         if fails:
             self.save_info_lbl.configure(foreground="#b45309")
-            head = f"已保存 {n} 张，{len(fails)} 张失败"
+            head = f"已保存 {n} 个文件，{len(fails)} 张失败"
         else:
             self.save_info_lbl.configure(foreground="#2f7d4f")
-            head = f"✓ 已保存 {n} 张"
+            head = f"✓ 已保存 {n} 个文件"
         lines = [head]
+        if limit_mb > 0:
+            lines.append(f"体积上限：每个文件 ≤ {limit_mb:g} MB（超出自动缩小）")
         if dirs:
             lines.append("保存到：")
             for d in dirs[:6]:
@@ -573,7 +1370,7 @@ class App:
         if fails:
             lines.append("失败：" + "；".join(fails[:4]))
         self.save_info.set("\n".join(lines))
-        self.status.set(f"已保存 {n} 张" if dirs else "保存失败")
+        self.status.set(f"已保存 {n} 个文件" if dirs else "保存失败")
 
 
 def selftest_finish(root, app):
