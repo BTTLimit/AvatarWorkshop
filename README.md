@@ -3,7 +3,9 @@
 把图片批量抠成头像的 Windows 小工具：抠图、换背景色、方形 / 圆形、512–2048、实时预览，保存透明或带底色的 PNG。
 可与 [ASS 取色器](https://github.com/BTTLimit/ASSColorPicker) 联动：从取色器吸色后自动套到底色。
 
-![截图](docs/screenshot.png)
+![主界面](docs/main.png)
+![修边 / 框选 / 钢笔](docs/refine.png)
+![全屏修图](docs/fullscreen.jpg)
 
 ## 功能
 
