@@ -1,5 +1,30 @@
 # 头像工坊 (Avatar Workshop)
 
+把动漫 / 插画（真人照片也行）里的人物抠出来，出透明底、方形头像、圆形头像，可选背景色。
+
+## 功能
+
+- 两档模型：**快速 ISNet**（约 1.1 秒/张）与 **干净 BirefNet**（约 6.8 秒/张，浅色背景更干净）
+- 「保留发丝」模式：软 alpha + 边带 matte，细发丝不会被削成点
+- 修边工具：魔棒（按颜色连通域）、框选、钢笔（曲线/折线），可消除也可从原图恢复
+- 全屏修图（Ctrl+F）、撤销 / 重做（Ctrl+Z / Ctrl+Shift+Z）
+- 输出开关：抠图 / 带底色 / 方形 / 圆形 任选，可设「每个文件 ≤ N MB」自动压
+- 和「ASS 取色器」联动：点吸色自动开吸管，取完回填并切回本窗口
+
+## 安装
+
+- **用现成的**：从 [Releases](https://github.com/BTTLimit/AvatarWorkshop/releases) 下载 `AvatarWorkshop-v*-portable.zip`（约 146 MB，含运行时），解压即用，免装 Python。
+- **从源码跑**：`pip install rembg onnxruntime pillow`，再运行 `avatar_gui.py`；首次抠图会下载模型（约 176 MB）到 `%USERPROFILE%\.rembg`。
+
+## 使用
+
+- 把图片拖进窗口 → 左侧列表确认 → 选形状 / 输出尺寸 / 背景色 / 输出类型。
+- 点「开始抠图」，完成后点「保存全部」，结果写在原图所在文件夹。
+- 要点吸色：取消勾选「取色时隐藏本窗口和命令行」，点「取色器吸色」即可对着本体取色。
+
+<details>
+<summary>详细说明（原有内容）</summary>
+
 把图片批量抠成头像的 Windows 小工具：抠图、换背景色、方形 / 圆形、512–2048、实时预览，保存透明或带底色的 PNG。
 可与 [ASS 取色器](https://github.com/BTTLimit/ASSColorPicker) 联动：从取色器吸色后自动套到底色。
 
@@ -151,3 +176,5 @@ docs/screenshot.png README 截图
 ## 许可
 
 MIT，见 [LICENSE](LICENSE)。
+
+</details>
