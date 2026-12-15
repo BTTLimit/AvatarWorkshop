@@ -485,7 +485,7 @@ def square_head_crop(im: Image.Image) -> Image.Image:
     """裁一张 1:1 的头像构图：以脸为中心，上方留头发，下方留一点肩。"""
     box = face_box(im)
     w, h = im.size
-    side = float(min(w, h))
+    side = min(w, h)
     if box is None:
         cx, cy = w / 2, h / 2
     else:
@@ -494,12 +494,20 @@ def square_head_crop(im: Image.Image) -> Image.Image:
         cy = (fy0 + fy1) / 2 - 0.06 * side
     cx = min(max(cx, side / 2), w - side / 2) if side <= w else w / 2
     cy = min(max(cy, side / 2), h - side / 2) if side <= h else h / 2
-    left, top = cx - side / 2, cy - side / 2
-    return im.crop((int(round(left)), int(round(top)), int(round(left + side)), int(round(top + side))))
+    # 先取整数起点，终点用同一个 side 加上去；不能两端各自 round（半像素时可能差 1px，变拉伸）
+    left = int(round(cx - side / 2))
+    top = int(round(cy - side / 2))
+    return im.crop((left, top, left + side, top + side))
 
 
 def to_square(im: Image.Image, size: int) -> Image.Image:
-    return im.resize((size, size), Image.LANCZOS)
+    """居中裁出 1:1 再等比缩到 size×size；不把非方图硬压成正方形。"""
+    w, h = im.size
+    side = min(w, h)
+    left = (w - side) // 2
+    top = (h - side) // 2
+    sq = im.crop((left, top, left + side, top + side))
+    return sq.resize((size, size), Image.LANCZOS)
 
 
 def circle_mask(size: int, inset: float = 0.0) -> Image.Image:

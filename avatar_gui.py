@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""头像工坊 v1.9.6 —— 图形界面：抠图 + 背景调色 + 实时预览（含取色器剪贴板联动）。
+"""头像工坊 v1.9.7 —— 图形界面：抠图 + 背景调色 + 实时预览（含取色器剪贴板联动）。
 
 和命令行版共用 avatar_cutout.py 里同一套算法：预览和保存走同一条代码路径，
 所以预览看到的就是保存下来的样子。
@@ -35,18 +35,25 @@ def log(*a):
 
 
 def save_limited(img, path, limit_bytes):
-    """保存 PNG；limit_bytes>0 时保证文件不超过它（优先缩小分辨率，保 RGBA 平滑边缘）。"""
+    """保存 PNG；limit_bytes>0 时尽力压到限制内（优先等比缩小，保 RGBA 平滑边缘）。
+
+    所有缩小都从原图按同一个 scale 同时算宽高，绝不把某一边单独夹到 64 像素；
+    若缩到最小边不足 64 仍超限，就只量化颜色，不改宽高比。
+    """
     img.save(path, optimize=True, compress_level=9)
     if limit_bytes <= 0:
         return
     if os.path.getsize(path) <= limit_bytes:
         return
     cur = img
-    for _ in range(16):
-        w, h = cur.size
-        if min(w, h) <= 64:
+    ow, oh = img.size
+    scale = 1.0
+    for _ in range(64):
+        scale *= 0.88
+        tw, th = int(round(ow * scale)), int(round(oh * scale))
+        if min(tw, th) < 64:
             break
-        cur = cur.resize((max(64, int(w * 0.88)), max(64, int(h * 0.88))), Image.LANCZOS)
+        cur = img.resize((tw, th), Image.LANCZOS)
         cur.save(path, optimize=True, compress_level=9)
         if os.path.getsize(path) <= limit_bytes:
             return
@@ -115,7 +122,7 @@ class App:
         self._clip_last = core.clipboard_text()
         self._clip_stop = threading.Event()
 
-        root.title("头像工坊 v1.9.6  ·  背景调色 + 预览")
+        root.title("头像工坊 v1.9.7  ·  背景调色 + 预览")
         root.geometry("1080x860")
         root.minsize(1000, 800)
 
